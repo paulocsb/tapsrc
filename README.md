@@ -51,6 +51,11 @@ tapsrc --all
 # Fetch a scoped package
 tapsrc @radix-ui/react-dialog
 
+# Explicit registry
+tapsrc --gem rails sidekiq
+tapsrc --pip requests fastapi
+tapsrc --npm lodash
+
 # Preview without doing anything
 tapsrc lodash --dry-run
 
@@ -102,7 +107,10 @@ This block is written once and never modified again. The manifest JSON is the li
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--all` | Fetch all deps from `package.json` | — |
+| `--npm` | Use npm registry | auto-detected |
+| `--gem` | Use RubyGems registry | auto-detected |
+| `--pip` | Use PyPI registry | auto-detected |
+| `--all` | Fetch all direct deps from manifest file | — |
 | `--dir <path>` | Target project directory | cwd |
 | `--output <dir>` | Storage directory name | `.tapsrc` |
 | `--no-gitignore` | Skip `.gitignore` update | — |
@@ -115,7 +123,7 @@ This block is written once and never modified again. The manifest JSON is the li
 
 - [ ] RubyGems + Gemfile.lock support
 - [x] `--all` to fetch all explicit dependencies from `package.json`
-- [ ] PyPI support
+- [x] PyPI + Python version detection (`Pipfile.lock`, `requirements.txt`)
 - [ ] MCP server mode
 
 ## License

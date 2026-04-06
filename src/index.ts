@@ -4,7 +4,9 @@ import { readFile, mkdir, rm } from 'fs/promises'
 import { join, relative } from 'path'
 import { runDoctor } from './doctor.js'
 import { NpmRegistry } from './registries/npm.js'
+import { RubyGemsRegistry } from './registries/rubygems.js'
 import { NodeVersionDetector } from './detectors/node.js'
+import { RubyVersionDetector, readGemfileLockDeps } from './detectors/ruby.js'
 import { resolveTag, listRecentTags } from './fetcher/tagResolver.js'
 import { cloneAtTag } from './fetcher/gitFetcher.js'
 import {
@@ -17,9 +19,15 @@ import { updateGitignore } from './writers/gitignoreWriter.js'
 import { updateAgentsMd } from './writers/agentsMdWriter.js'
 import { logger } from './utils/logger.js'
 import { confirm } from './utils/prompt.js'
+import type { RegistryClient } from './registries/types.js'
+import type { VersionDetector } from './detectors/types.js'
+
+type Registry = 'npm' | 'gem'
 
 interface Options {
   all: boolean
+  npm: boolean
+  gem: boolean
   dir: string
   output: string
   gitignore: boolean
@@ -29,11 +37,31 @@ interface Options {
   force: boolean
 }
 
+function detectRegistry(projectDir: string): Registry | null {
+  const hasNode = existsSync(join(projectDir, 'package.json'))
+  const hasRuby = existsSync(join(projectDir, 'Gemfile'))
+  if (hasNode && !hasRuby) return 'npm'
+  if (hasRuby && !hasNode) return 'gem'
+  return null
+}
+
+function getRegistryClient(registry: Registry): RegistryClient {
+  if (registry === 'gem') return new RubyGemsRegistry()
+  return new NpmRegistry()
+}
+
+function getVersionDetector(registry: Registry): VersionDetector {
+  if (registry === 'gem') return new RubyVersionDetector()
+  return new NodeVersionDetector()
+}
+
+function registryLabel(registry: Registry): string {
+  return registry === 'gem' ? 'RubyGems' : 'npm'
+}
+
 async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
   const pkgPath = join(projectDir, 'package.json')
-  if (!existsSync(pkgPath)) {
-    throw new Error(`No package.json found in ${projectDir}`)
-  }
+  if (!existsSync(pkgPath)) throw new Error(`No package.json found in ${projectDir}`)
   const content = await readFile(pkgPath, 'utf-8')
   const pkg = JSON.parse(content) as {
     dependencies?: Record<string, string>
@@ -45,7 +73,7 @@ async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
   ]
 }
 
-async function fetchPackage(packageName: string, options: Options): Promise<void> {
+async function fetchPackage(packageName: string, registry: Registry, options: Options): Promise<void> {
   const projectDir = options.dir
   const storageRoot = getStorageRoot(projectDir, options.output)
   const packageDir = getPackageDir(storageRoot, packageName)
@@ -61,16 +89,16 @@ async function fetchPackage(packageName: string, options: Options): Promise<void
     }
   }
 
-  const registry = new NpmRegistry()
-  logger.info('Querying npm registry...')
-  const repoUrl = await registry.getRepoUrl(packageName)
+  const client = getRegistryClient(registry)
+  logger.info(`Querying ${registryLabel(registry)} registry...`)
+  const repoUrl = await client.getRepoUrl(packageName)
   if (!repoUrl) {
     logger.error(`No repository URL found for "${packageName}" — cannot fetch source`)
     return
   }
   logger.info(`Repository: ${repoUrl}`)
 
-  const detector = new NodeVersionDetector()
+  const detector = getVersionDetector(registry)
   const version = await detector.detect(packageName, projectDir)
   if (version) {
     logger.info(`Detected version: ${version}`)
@@ -118,7 +146,7 @@ async function fetchPackage(packageName: string, options: Options): Promise<void
   }
 
   await upsertManifestEntry(storageRoot, packageName, {
-    registry: 'npm',
+    registry,
     detectedVersion: version,
     resolvedTag: tag,
     repoUrl,
@@ -166,7 +194,9 @@ async function main(): Promise<void> {
     .description('Fetch package source code for AI coding agents')
     .version('0.1.0')
     .argument('[packages...]', 'Package names to fetch')
-    .option('--all', 'Fetch all dependencies listed in package.json')
+    .option('--npm', 'Use npm registry')
+    .option('--gem', 'Use RubyGems registry')
+    .option('--all', 'Fetch all direct dependencies from package.json or Gemfile.lock')
     .option('--dir <path>', 'Target project directory', process.cwd())
     .option('--output <dir>', 'Storage directory name', '.tapsrc')
     .option('--no-gitignore', 'Skip .gitignore update')
@@ -182,20 +212,43 @@ async function main(): Promise<void> {
         process.exit(1)
       }
 
-      let targets: string[] = packages
+      if (opts.npm && opts.gem) {
+        logger.error('Cannot use --npm and --gem together')
+        process.exit(1)
+      }
 
-      if (opts.all) {
-        if (packages.length > 0) {
-          logger.error('Cannot use --all together with explicit package names')
+      if (opts.all && packages.length > 0) {
+        logger.error('Cannot use --all together with explicit package names')
+        process.exit(1)
+      }
+
+      // Resolve registry
+      let registry: Registry
+      if (opts.gem) {
+        registry = 'gem'
+      } else if (opts.npm) {
+        registry = 'npm'
+      } else {
+        const detected = detectRegistry(projectDir)
+        if (!detected) {
+          logger.error('Could not detect project type. Use --npm or --gem to specify the registry.')
           process.exit(1)
         }
+        registry = detected
+      }
+
+      // Resolve targets
+      let targets: string[] = packages
+      if (opts.all) {
         try {
-          targets = await readPackageJsonDeps(projectDir)
+          targets = registry === 'gem'
+            ? await readGemfileLockDeps(projectDir)
+            : await readPackageJsonDeps(projectDir)
         } catch (err) {
           logger.error(err instanceof Error ? err.message : String(err))
           process.exit(1)
         }
-        logger.info(`Found ${targets.length} packages in package.json`)
+        logger.info(`Found ${targets.length} packages in ${registry === 'gem' ? 'Gemfile.lock' : 'package.json'}`)
       }
 
       if (targets.length === 0) {
@@ -205,7 +258,7 @@ async function main(): Promise<void> {
 
       for (const pkg of targets) {
         try {
-          await fetchPackage(pkg, opts)
+          await fetchPackage(pkg, registry, opts)
         } catch (err) {
           logger.error(`${pkg}: ${err instanceof Error ? err.message : String(err)}`)
         }

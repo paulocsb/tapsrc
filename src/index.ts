@@ -1,30 +1,17 @@
 import { Command } from 'commander'
 import { existsSync } from 'fs'
-import { readFile, mkdir, rm } from 'fs/promises'
-import { join, relative } from 'path'
+import { readFile } from 'fs/promises'
+import { join } from 'path'
 import { runDoctor } from './doctor.js'
-import { NpmRegistry } from './registries/npm.js'
-import { RubyGemsRegistry } from './registries/rubygems.js'
-import { PyPIRegistry } from './registries/pypi.js'
-import { NodeVersionDetector } from './detectors/node.js'
-import { RubyVersionDetector, readGemfileLockDeps } from './detectors/ruby.js'
-import { PythonVersionDetector, readPythonDeps } from './detectors/python.js'
-import { resolveTag, listRecentTags } from './fetcher/tagResolver.js'
-import { cloneAtTag } from './fetcher/gitFetcher.js'
-import {
-  getStorageRoot,
-  getPackageDir,
-  getManifestEntry,
-  upsertManifestEntry,
-} from './storage/layout.js'
+import { runServer } from './server.js'
+import { fetchPackage, type Registry } from './core.js'
+import { readGemfileLockDeps } from './detectors/ruby.js'
+import { readPythonDeps } from './detectors/python.js'
+import { getStorageRoot } from './storage/layout.js'
 import { updateGitignore } from './writers/gitignoreWriter.js'
 import { updateAgentsMd } from './writers/agentsMdWriter.js'
 import { logger } from './utils/logger.js'
 import { confirm } from './utils/prompt.js'
-import type { RegistryClient } from './registries/types.js'
-import type { VersionDetector } from './detectors/types.js'
-
-type Registry = 'npm' | 'gem' | 'pip'
 
 interface Options {
   all: boolean
@@ -43,31 +30,15 @@ interface Options {
 function detectRegistry(projectDir: string): Registry | null {
   const hasNode = existsSync(join(projectDir, 'package.json'))
   const hasRuby = existsSync(join(projectDir, 'Gemfile'))
-  const hasPython = existsSync(join(projectDir, 'requirements.txt')) || existsSync(join(projectDir, 'Pipfile'))
+  const hasPython =
+    existsSync(join(projectDir, 'requirements.txt')) ||
+    existsSync(join(projectDir, 'Pipfile'))
   const signals = [hasNode, hasRuby, hasPython].filter(Boolean).length
   if (signals > 1) return null
   if (hasNode) return 'npm'
   if (hasRuby) return 'gem'
   if (hasPython) return 'pip'
   return null
-}
-
-function getRegistryClient(registry: Registry): RegistryClient {
-  if (registry === 'gem') return new RubyGemsRegistry()
-  if (registry === 'pip') return new PyPIRegistry()
-  return new NpmRegistry()
-}
-
-function getVersionDetector(registry: Registry): VersionDetector {
-  if (registry === 'gem') return new RubyVersionDetector()
-  if (registry === 'pip') return new PythonVersionDetector()
-  return new NodeVersionDetector()
-}
-
-function registryLabel(registry: Registry): string {
-  if (registry === 'gem') return 'RubyGems'
-  if (registry === 'pip') return 'PyPI'
-  return 'npm'
 }
 
 async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
@@ -82,90 +53,6 @@ async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
     ...Object.keys(pkg.dependencies ?? {}),
     ...Object.keys(pkg.devDependencies ?? {}),
   ]
-}
-
-async function fetchPackage(packageName: string, registry: Registry, options: Options): Promise<void> {
-  const projectDir = options.dir
-  const storageRoot = getStorageRoot(projectDir, options.output)
-  const packageDir = getPackageDir(storageRoot, packageName)
-  const relativeStoragePath = relative(projectDir, packageDir)
-
-  logger.step(`Fetching ${packageName}`)
-
-  if (!options.force) {
-    const existing = await getManifestEntry(storageRoot, packageName)
-    if (existing && existsSync(packageDir)) {
-      logger.info(`Already fetched at ${relativeStoragePath} (${existing.resolvedTag}) — use --force to re-fetch`)
-      return
-    }
-  }
-
-  const client = getRegistryClient(registry)
-  logger.info(`Querying ${registryLabel(registry)} registry...`)
-  const repoUrl = await client.getRepoUrl(packageName)
-  if (!repoUrl) {
-    logger.error(`No repository URL found for "${packageName}" — cannot fetch source`)
-    return
-  }
-  logger.info(`Repository: ${repoUrl}`)
-
-  const detector = getVersionDetector(registry)
-  const version = await detector.detect(packageName, projectDir)
-  if (version) {
-    logger.info(`Detected version: ${version}`)
-  } else {
-    logger.warn(`Could not detect installed version of "${packageName}" — will try latest tag`)
-  }
-
-  let tag: string | null = null
-  if (version) {
-    logger.info('Resolving git tag...')
-    tag = await resolveTag(repoUrl, version)
-  }
-
-  if (!tag) {
-    const recent = await listRecentTags(repoUrl)
-    if (recent.length === 0) {
-      logger.error(`No tags found in ${repoUrl}`)
-      return
-    }
-    logger.warn(`No exact tag match for version "${version ?? 'unknown'}"`)
-    logger.info(`Most recent tags: ${recent.join(', ')}`)
-    tag = recent[0]
-    logger.info(`Using latest tag: ${tag}`)
-  } else {
-    logger.info(`Resolved tag: ${tag}`)
-  }
-
-  if (options.dryRun) {
-    logger.dry(`Would clone ${repoUrl} @ ${tag} → ${relativeStoragePath}`)
-    return
-  }
-
-  if (existsSync(packageDir)) {
-    await rm(packageDir, { recursive: true, force: true })
-  }
-  await mkdir(packageDir, { recursive: true })
-  await rm(packageDir, { recursive: true, force: true })
-
-  logger.step(`Cloning ${repoUrl} @ ${tag}...`)
-  try {
-    await cloneAtTag(repoUrl, tag, packageDir)
-  } catch (err) {
-    logger.error(`Clone failed: ${err instanceof Error ? err.message : String(err)}`)
-    return
-  }
-
-  await upsertManifestEntry(storageRoot, packageName, {
-    registry,
-    detectedVersion: version,
-    resolvedTag: tag,
-    repoUrl,
-    storagePath: relativeStoragePath,
-    fetchedAt: new Date().toISOString(),
-  })
-
-  logger.success(`${packageName} → ${relativeStoragePath}`)
 }
 
 async function runSideEffects(projectDir: string, opts: Options): Promise<void> {
@@ -208,7 +95,7 @@ async function main(): Promise<void> {
     .option('--npm', 'Use npm registry')
     .option('--gem', 'Use RubyGems registry')
     .option('--pip', 'Use PyPI registry')
-    .option('--all', 'Fetch all direct dependencies from package.json or Gemfile.lock')
+    .option('--all', 'Fetch all direct dependencies from manifest file')
     .option('--dir <path>', 'Target project directory', process.cwd())
     .option('--output <dir>', 'Storage directory name', '.tapsrc')
     .option('--no-gitignore', 'Skip .gitignore update')
@@ -237,25 +124,22 @@ async function main(): Promise<void> {
 
       // Resolve registry
       let registry: Registry
-      if (opts.gem) {
-        registry = 'gem'
-      } else if (opts.pip) {
-        registry = 'pip'
-      } else if (opts.npm) {
-        registry = 'npm'
-      } else {
+      if (opts.gem) registry = 'gem'
+      else if (opts.pip) registry = 'pip'
+      else if (opts.npm) registry = 'npm'
+      else {
         const detected = detectRegistry(projectDir)
         if (!detected) {
-          logger.error('Could not detect project type. Use --npm or --gem to specify the registry.')
+          logger.error('Could not detect project type. Use --npm, --gem, or --pip.')
           process.exit(1)
         }
         registry = detected
       }
 
       // Resolve targets
+      const sourceFile = { npm: 'package.json', gem: 'Gemfile.lock', pip: 'Pipfile / requirements.txt' }
       let targets: string[] = packages
       if (opts.all) {
-        const sourceFile = { npm: 'package.json', gem: 'Gemfile.lock', pip: 'Pipfile / requirements.txt' }
         try {
           if (registry === 'gem') targets = await readGemfileLockDeps(projectDir)
           else if (registry === 'pip') targets = await readPythonDeps(projectDir)
@@ -274,7 +158,12 @@ async function main(): Promise<void> {
 
       for (const pkg of targets) {
         try {
-          await fetchPackage(pkg, registry, opts)
+          await fetchPackage(pkg, registry, {
+            dir: projectDir,
+            output: opts.output,
+            force: opts.force,
+            dryRun: opts.dryRun,
+          })
         } catch (err) {
           logger.error(`${pkg}: ${err instanceof Error ? err.message : String(err)}`)
         }
@@ -282,6 +171,11 @@ async function main(): Promise<void> {
 
       await runSideEffects(projectDir, opts)
     })
+
+  program
+    .command('serve')
+    .description('Start the MCP server (stdio transport)')
+    .action(runServer)
 
   program
     .command('doctor')

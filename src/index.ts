@@ -1,0 +1,228 @@
+import { Command } from 'commander'
+import { existsSync } from 'fs'
+import { readFile, mkdir, rm } from 'fs/promises'
+import { join, relative } from 'path'
+import { runDoctor } from './doctor.js'
+import { NpmRegistry } from './registries/npm.js'
+import { NodeVersionDetector } from './detectors/node.js'
+import { resolveTag, listRecentTags } from './fetcher/tagResolver.js'
+import { cloneAtTag } from './fetcher/gitFetcher.js'
+import {
+  getStorageRoot,
+  getPackageDir,
+  getManifestEntry,
+  upsertManifestEntry,
+} from './storage/layout.js'
+import { updateGitignore } from './writers/gitignoreWriter.js'
+import { updateAgentsMd } from './writers/agentsMdWriter.js'
+import { logger } from './utils/logger.js'
+import { confirm } from './utils/prompt.js'
+
+interface Options {
+  all: boolean
+  dir: string
+  output: string
+  gitignore: boolean
+  agentsMd: boolean
+  dryRun: boolean
+  yes: boolean
+  force: boolean
+}
+
+async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
+  const pkgPath = join(projectDir, 'package.json')
+  if (!existsSync(pkgPath)) {
+    throw new Error(`No package.json found in ${projectDir}`)
+  }
+  const content = await readFile(pkgPath, 'utf-8')
+  const pkg = JSON.parse(content) as {
+    dependencies?: Record<string, string>
+    devDependencies?: Record<string, string>
+  }
+  return [
+    ...Object.keys(pkg.dependencies ?? {}),
+    ...Object.keys(pkg.devDependencies ?? {}),
+  ]
+}
+
+async function fetchPackage(packageName: string, options: Options): Promise<void> {
+  const projectDir = options.dir
+  const storageRoot = getStorageRoot(projectDir, options.output)
+  const packageDir = getPackageDir(storageRoot, packageName)
+  const relativeStoragePath = relative(projectDir, packageDir)
+
+  logger.step(`Fetching ${packageName}`)
+
+  if (!options.force) {
+    const existing = await getManifestEntry(storageRoot, packageName)
+    if (existing && existsSync(packageDir)) {
+      logger.info(`Already fetched at ${relativeStoragePath} (${existing.resolvedTag}) — use --force to re-fetch`)
+      return
+    }
+  }
+
+  const registry = new NpmRegistry()
+  logger.info('Querying npm registry...')
+  const repoUrl = await registry.getRepoUrl(packageName)
+  if (!repoUrl) {
+    logger.error(`No repository URL found for "${packageName}" — cannot fetch source`)
+    return
+  }
+  logger.info(`Repository: ${repoUrl}`)
+
+  const detector = new NodeVersionDetector()
+  const version = await detector.detect(packageName, projectDir)
+  if (version) {
+    logger.info(`Detected version: ${version}`)
+  } else {
+    logger.warn(`Could not detect installed version of "${packageName}" — will try latest tag`)
+  }
+
+  let tag: string | null = null
+  if (version) {
+    logger.info('Resolving git tag...')
+    tag = await resolveTag(repoUrl, version)
+  }
+
+  if (!tag) {
+    const recent = await listRecentTags(repoUrl)
+    if (recent.length === 0) {
+      logger.error(`No tags found in ${repoUrl}`)
+      return
+    }
+    logger.warn(`No exact tag match for version "${version ?? 'unknown'}"`)
+    logger.info(`Most recent tags: ${recent.join(', ')}`)
+    tag = recent[0]
+    logger.info(`Using latest tag: ${tag}`)
+  } else {
+    logger.info(`Resolved tag: ${tag}`)
+  }
+
+  if (options.dryRun) {
+    logger.dry(`Would clone ${repoUrl} @ ${tag} → ${relativeStoragePath}`)
+    return
+  }
+
+  if (existsSync(packageDir)) {
+    await rm(packageDir, { recursive: true, force: true })
+  }
+  await mkdir(packageDir, { recursive: true })
+  await rm(packageDir, { recursive: true, force: true })
+
+  logger.step(`Cloning ${repoUrl} @ ${tag}...`)
+  try {
+    await cloneAtTag(repoUrl, tag, packageDir)
+  } catch (err) {
+    logger.error(`Clone failed: ${err instanceof Error ? err.message : String(err)}`)
+    return
+  }
+
+  await upsertManifestEntry(storageRoot, packageName, {
+    registry: 'npm',
+    detectedVersion: version,
+    resolvedTag: tag,
+    repoUrl,
+    storagePath: relativeStoragePath,
+    fetchedAt: new Date().toISOString(),
+  })
+
+  logger.success(`${packageName} → ${relativeStoragePath}`)
+}
+
+async function runSideEffects(projectDir: string, opts: Options): Promise<void> {
+  const storageRoot = getStorageRoot(projectDir, opts.output)
+
+  if (opts.gitignore !== false) {
+    if (!opts.dryRun) {
+      const shouldUpdate = opts.yes || (await confirm(`Add ${opts.output}/ to .gitignore?`))
+      if (shouldUpdate) {
+        const updated = await updateGitignore(projectDir, storageRoot)
+        if (updated) logger.success('.gitignore updated')
+        else logger.info('.gitignore already contains the entry')
+      }
+    } else {
+      logger.dry(`Would update .gitignore with ${opts.output}/`)
+    }
+  }
+
+  if (opts.agentsMd !== false) {
+    if (!opts.dryRun) {
+      const shouldUpdate = opts.yes || (await confirm('Update AGENTS.md / CLAUDE.md?'))
+      if (shouldUpdate) {
+        const { file, created } = await updateAgentsMd(projectDir, opts.output)
+        logger.success(`${file} ${created ? 'created' : 'updated'}`)
+      }
+    } else {
+      logger.dry('Would update AGENTS.md / CLAUDE.md')
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const program = new Command()
+
+  program
+    .name('tapsrc')
+    .description('Fetch package source code for AI coding agents')
+    .version('0.1.0')
+    .argument('[packages...]', 'Package names to fetch')
+    .option('--all', 'Fetch all dependencies listed in package.json')
+    .option('--dir <path>', 'Target project directory', process.cwd())
+    .option('--output <dir>', 'Storage directory name', '.tapsrc')
+    .option('--no-gitignore', 'Skip .gitignore update')
+    .option('--no-agents-md', 'Skip AGENTS.md / CLAUDE.md update')
+    .option('--dry-run', 'Show what would be fetched without doing it')
+    .option('-y, --yes', 'Auto-confirm all prompts')
+    .option('--force', 'Re-fetch even if already stored')
+    .action(async (packages: string[], opts: Options) => {
+      const projectDir = opts.dir
+
+      if (!existsSync(projectDir)) {
+        logger.error(`Project directory not found: ${projectDir}`)
+        process.exit(1)
+      }
+
+      let targets: string[] = packages
+
+      if (opts.all) {
+        if (packages.length > 0) {
+          logger.error('Cannot use --all together with explicit package names')
+          process.exit(1)
+        }
+        try {
+          targets = await readPackageJsonDeps(projectDir)
+        } catch (err) {
+          logger.error(err instanceof Error ? err.message : String(err))
+          process.exit(1)
+        }
+        logger.info(`Found ${targets.length} packages in package.json`)
+      }
+
+      if (targets.length === 0) {
+        logger.error('No packages specified. Provide package names or use --all.')
+        process.exit(1)
+      }
+
+      for (const pkg of targets) {
+        try {
+          await fetchPackage(pkg, opts)
+        } catch (err) {
+          logger.error(`${pkg}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+
+      await runSideEffects(projectDir, opts)
+    })
+
+  program
+    .command('doctor')
+    .description('Check environment dependencies')
+    .action(runDoctor)
+
+  await program.parseAsync(process.argv)
+}
+
+main().catch((err) => {
+  logger.error(err instanceof Error ? err.message : String(err))
+  process.exit(1)
+})

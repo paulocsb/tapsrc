@@ -2,41 +2,48 @@ import { readFile, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { existsSync } from 'fs'
 
-const MARKER = '<!-- tapsrc -->'
+const MARKER = '<!-- tapsrc:start -->'
 const AGENTS_FILES = ['AGENTS.md', 'CLAUDE.md', '.agent-instructions.md']
 
-function buildBlock(storageDir: string): string {
-  return `## Package Source References (tapsrc)
+const BLOCK = `<!-- tapsrc:start -->
 
-Source code for referenced packages is stored in \`${storageDir}/\`.
-See \`${storageDir}/.tapsrc-manifest.json\` for the full index of available packages and their local paths.
+## Package Source
 
-${MARKER}`
-}
+This project uses \`tapsrc\` to store local copies of dependency source code in \`.tapsrc/\`.
+Check \`.tapsrc/.tapsrc-manifest.json\` to see what packages are available and where they live.
+
+When types or docs aren't enough to answer a question, read the source directly from \`.tapsrc/<package>/\`.
+
+### Need a package that isn't there yet?
+
+\`\`\`bash
+tapsrc <package>              # npm            (e.g. tapsrc lodash)
+tapsrc --gem <package>        # RubyGems       (e.g. tapsrc --gem rails)
+tapsrc --pip <package>        # PyPI           (e.g. tapsrc --pip requests)
+\`\`\`
+
+<!-- tapsrc:end -->`
 
 export async function updateAgentsMd(
-  projectDir: string,
-  storageDir: string
+  projectDir: string
 ): Promise<{ file: string; created: boolean }> {
   const existing = AGENTS_FILES.find((f) => existsSync(join(projectDir, f)))
   const targetFile = existing ?? 'AGENTS.md'
   const targetPath = join(projectDir, targetFile)
 
-  const block = buildBlock(storageDir)
-
   if (!existsSync(targetPath)) {
-    await writeFile(targetPath, `${block}\n`)
+    await writeFile(targetPath, `# AGENTS.md\n\n${BLOCK}\n`)
     return { file: targetFile, created: true }
   }
 
   const content = await readFile(targetPath, 'utf-8')
 
-  // Already written — don't touch it
+  // Already written — the manifest is the live index, nothing to update
   if (content.includes(MARKER)) {
     return { file: targetFile, created: false }
   }
 
   const suffix = content.endsWith('\n') ? '\n' : '\n\n'
-  await writeFile(targetPath, content + suffix + block + '\n')
+  await writeFile(targetPath, content + suffix + BLOCK + '\n')
   return { file: targetFile, created: false }
 }

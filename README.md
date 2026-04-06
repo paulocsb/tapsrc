@@ -71,12 +71,12 @@ tapsrc doctor
 
 ## What it does
 
-1. Queries the npm registry for the package's repository URL
-2. Detects the installed version from `package-lock.json`, `yarn.lock`, or `package.json`
+1. Queries the registry for the package's repository URL
+2. Detects the installed version from your lock file
 3. Resolves the matching git tag
 4. Shallow-clones the repository at that tag into `.tapsrc/<package>/`
 5. Updates `.gitignore` to exclude `.tapsrc/`
-6. Updates `AGENTS.md` or `CLAUDE.md` with a reference table for your agent
+6. Creates or updates `AGENTS.md` with instructions for your agent
 
 ## Output
 
@@ -90,18 +90,11 @@ your-project/
         └── react-dialog/
 ```
 
-## Generated AGENTS.md
+## Agent context
 
-On first run, `tapsrc` appends a single block to `AGENTS.md` (or `CLAUDE.md` if it already exists) pointing to the manifest:
+After fetching, `tapsrc` writes a managed block into `AGENTS.md` (or `CLAUDE.md` if it exists) so your agent knows what's available and how to fetch more. The block is bounded by `<!-- tapsrc:start -->` and `<!-- tapsrc:end -->` markers — everything outside those markers is yours to edit freely.
 
-```markdown
-## Package Source References (tapsrc)
-
-Source code for referenced packages is stored in `.tapsrc/`.
-See `.tapsrc/.tapsrc-manifest.json` for the full index of available packages and their local paths.
-```
-
-This block is written once and never modified again. The manifest JSON is the live source of truth — your agent reads it directly to discover what's available and where.
+The manifest at `.tapsrc/.tapsrc-manifest.json` is the machine-readable index your agent can query directly.
 
 ## Options
 
@@ -119,12 +112,44 @@ This block is written once and never modified again. The manifest JSON is the li
 | `-y, --yes` | Auto-confirm all prompts | — |
 | `--force` | Re-fetch even if already stored | — |
 
+## MCP Server
+
+`tapsrc` can run as an MCP server so your AI agent can fetch package source directly during a session — no manual CLI needed.
+
+### Start the server
+
+```bash
+tapsrc serve
+```
+
+### Register with Claude Code
+
+Add to your `claude_code_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "tapsrc": {
+      "command": "tapsrc",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+### Available tools
+
+| Tool | Description |
+|------|-------------|
+| `fetch_source` | Fetch source for a package. Accepts `package`, `registry`, `dir`, `force` |
+| `list_sources` | List all already-fetched packages and their local paths |
+
 ## Roadmap
 
-- [ ] RubyGems + Gemfile.lock support
-- [x] `--all` to fetch all explicit dependencies from `package.json`
-- [x] PyPI + Python version detection (`Pipfile.lock`, `requirements.txt`)
-- [ ] MCP server mode
+- [x] npm support + `--all`
+- [x] RubyGems + `Gemfile.lock`
+- [x] PyPI + `Pipfile.lock` / `requirements.txt`
+- [x] MCP server (`tapsrc serve`) with `fetch_source` and `list_sources` tools
 
 ## License
 

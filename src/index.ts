@@ -75,7 +75,7 @@ async function runSideEffects(projectDir: string, opts: Options): Promise<void> 
     if (!opts.dryRun) {
       const shouldUpdate = opts.yes || (await confirm('Update AGENTS.md / CLAUDE.md?'))
       if (shouldUpdate) {
-        const { file, created } = await updateAgentsMd(projectDir, opts.output)
+        const { file, created } = await updateAgentsMd(projectDir)
         logger.success(`${file} ${created ? 'created' : 'updated'}`)
       }
     } else {

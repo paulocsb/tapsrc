@@ -5,8 +5,10 @@ import { join, relative } from 'path'
 import { runDoctor } from './doctor.js'
 import { NpmRegistry } from './registries/npm.js'
 import { RubyGemsRegistry } from './registries/rubygems.js'
+import { PyPIRegistry } from './registries/pypi.js'
 import { NodeVersionDetector } from './detectors/node.js'
 import { RubyVersionDetector, readGemfileLockDeps } from './detectors/ruby.js'
+import { PythonVersionDetector, readPythonDeps } from './detectors/python.js'
 import { resolveTag, listRecentTags } from './fetcher/tagResolver.js'
 import { cloneAtTag } from './fetcher/gitFetcher.js'
 import {
@@ -22,12 +24,13 @@ import { confirm } from './utils/prompt.js'
 import type { RegistryClient } from './registries/types.js'
 import type { VersionDetector } from './detectors/types.js'
 
-type Registry = 'npm' | 'gem'
+type Registry = 'npm' | 'gem' | 'pip'
 
 interface Options {
   all: boolean
   npm: boolean
   gem: boolean
+  pip: boolean
   dir: string
   output: string
   gitignore: boolean
@@ -40,23 +43,31 @@ interface Options {
 function detectRegistry(projectDir: string): Registry | null {
   const hasNode = existsSync(join(projectDir, 'package.json'))
   const hasRuby = existsSync(join(projectDir, 'Gemfile'))
-  if (hasNode && !hasRuby) return 'npm'
-  if (hasRuby && !hasNode) return 'gem'
+  const hasPython = existsSync(join(projectDir, 'requirements.txt')) || existsSync(join(projectDir, 'Pipfile'))
+  const signals = [hasNode, hasRuby, hasPython].filter(Boolean).length
+  if (signals > 1) return null
+  if (hasNode) return 'npm'
+  if (hasRuby) return 'gem'
+  if (hasPython) return 'pip'
   return null
 }
 
 function getRegistryClient(registry: Registry): RegistryClient {
   if (registry === 'gem') return new RubyGemsRegistry()
+  if (registry === 'pip') return new PyPIRegistry()
   return new NpmRegistry()
 }
 
 function getVersionDetector(registry: Registry): VersionDetector {
   if (registry === 'gem') return new RubyVersionDetector()
+  if (registry === 'pip') return new PythonVersionDetector()
   return new NodeVersionDetector()
 }
 
 function registryLabel(registry: Registry): string {
-  return registry === 'gem' ? 'RubyGems' : 'npm'
+  if (registry === 'gem') return 'RubyGems'
+  if (registry === 'pip') return 'PyPI'
+  return 'npm'
 }
 
 async function readPackageJsonDeps(projectDir: string): Promise<string[]> {
@@ -196,6 +207,7 @@ async function main(): Promise<void> {
     .argument('[packages...]', 'Package names to fetch')
     .option('--npm', 'Use npm registry')
     .option('--gem', 'Use RubyGems registry')
+    .option('--pip', 'Use PyPI registry')
     .option('--all', 'Fetch all direct dependencies from package.json or Gemfile.lock')
     .option('--dir <path>', 'Target project directory', process.cwd())
     .option('--output <dir>', 'Storage directory name', '.tapsrc')
@@ -212,8 +224,9 @@ async function main(): Promise<void> {
         process.exit(1)
       }
 
-      if (opts.npm && opts.gem) {
-        logger.error('Cannot use --npm and --gem together')
+      const registryFlags = [opts.npm, opts.gem, opts.pip].filter(Boolean).length
+      if (registryFlags > 1) {
+        logger.error('Cannot use more than one registry flag at a time')
         process.exit(1)
       }
 
@@ -226,6 +239,8 @@ async function main(): Promise<void> {
       let registry: Registry
       if (opts.gem) {
         registry = 'gem'
+      } else if (opts.pip) {
+        registry = 'pip'
       } else if (opts.npm) {
         registry = 'npm'
       } else {
@@ -240,15 +255,16 @@ async function main(): Promise<void> {
       // Resolve targets
       let targets: string[] = packages
       if (opts.all) {
+        const sourceFile = { npm: 'package.json', gem: 'Gemfile.lock', pip: 'Pipfile / requirements.txt' }
         try {
-          targets = registry === 'gem'
-            ? await readGemfileLockDeps(projectDir)
-            : await readPackageJsonDeps(projectDir)
+          if (registry === 'gem') targets = await readGemfileLockDeps(projectDir)
+          else if (registry === 'pip') targets = await readPythonDeps(projectDir)
+          else targets = await readPackageJsonDeps(projectDir)
         } catch (err) {
           logger.error(err instanceof Error ? err.message : String(err))
           process.exit(1)
         }
-        logger.info(`Found ${targets.length} packages in ${registry === 'gem' ? 'Gemfile.lock' : 'package.json'}`)
+        logger.info(`Found ${targets.length} packages in ${sourceFile[registry]}`)
       }
 
       if (targets.length === 0) {
